@@ -1,0 +1,961 @@
+#include <AccelStepper.h>
+
+// Side length of the equilateral triangular platform (cm)
+const float SIDE_LENGTH = 37.0;
+const float CIRCUMRADIUS = SIDE_LENGTH / sqrt(3.0);
+
+// Physical length of each leg/rod (cm)
+const float LEG_LENGTH = 42.0;
+
+// Offset for MAX_HEIGHT from LEG_LENGTH
+const float HEIGHT_OFFSET = 2.0;
+
+// Maximum vertical height of the platform center when all legs are vertical
+const float MAX_HEIGHT = LEG_LENGTH + HEIGHT_OFFSET;
+
+// Minimum allowable vertical height of platform center (cm)
+const float MIN_HEIGHT = 5.0;
+
+// Maximum distance the base of a leg can slide outward from center (cm)
+const float MAX_SLIDE = 35.0;
+
+
+
+// Microstep setting on JKHSD57 driver
+// Must match DIP switch configuration on the driver
+// Common values: 200, 400, 800, 1600, 3200, 6400
+const int STEPS_PER_REV = 1600; // check your DIP switches
+
+// Lead screw pitch: linear travel per one full revolution of the screw (cm)
+const float CM_PER_REV = 0.8; // e.g. 8mm pitch = 0.8 cm/rev
+
+// Derived: steps needed per cm of linear slide travel
+// Used to convert cm -> motor steps
+const float STEPS_PER_CM = STEPS_PER_REV / CM_PER_REV;
+
+// Motor max speed (steps per second)
+// Start conservatively, increase if motion is too slow
+const float MOTOR_MAX_SPEED = 2000.0; // (steps/sec)
+
+// Motor acceleration (steps per second squared)
+// Start conservatively to avoid losing steps / stalling
+const float MOTOR_ACCELERATION = 1000.0; // (steps/sec^2)
+
+
+
+// Motor A -- Vertex A (on positive X axis, 0 degrees)
+const int PIN_STEP_A = 9;
+const int PIN_DIR_A  = 8;
+
+// Motor B -- Vertex B (120 degrees CCW from A)
+const int PIN_STEP_B = 7;
+const int PIN_DIR_B  = 6;
+
+// Motor C -- Vertex C (240 degrees CCW from A)
+const int PIN_STEP_C = 5;
+const int PIN_DIR_C  = 4;
+
+// Driver type for AccelStepper
+// DRIVER (type 1) = step + direction interface, matches PUL/DIR wiring
+const int DRIVER_TYPE = 1;
+
+
+
+AccelStepper motorA(DRIVER_TYPE, PIN_STEP_A, PIN_DIR_A);
+AccelStepper motorB(DRIVER_TYPE, PIN_STEP_B, PIN_DIR_B);
+AccelStepper motorC(DRIVER_TYPE, PIN_STEP_C, PIN_DIR_C);
+
+
+
+const float ANGLE_A_DEG = 0.0;    // degrees
+const float ANGLE_B_DEG = 120.0;  // degrees
+const float ANGLE_C_DEG = 240.0;  // degrees
+
+const float ANGLE_A_RAD = ANGLE_A_DEG * PI / 180.0;
+const float ANGLE_B_RAD = ANGLE_B_DEG * PI / 180.0;
+const float ANGLE_C_RAD = ANGLE_C_DEG * PI / 180.0;
+
+
+
+// Tracks whether motors are currently moving toward a target
+bool isMoving = false;
+
+// Current platform state (updated after each successful move command)
+float currentPitch_deg  = 0.0;
+float currentRoll_deg   = 0.0;
+float currentHeight_cm  = MAX_HEIGHT;
+
+// Target platform state (set by incoming command)
+float targetPitch_deg   = 0.0;
+float targetRoll_deg    = 0.0;
+float targetHeight_cm   = MAX_HEIGHT;
+
+// Computed vertex heights (Z values for each vertex after IK solve)
+float vertexZ_A = MAX_HEIGHT;
+float vertexZ_B = MAX_HEIGHT;
+float vertexZ_C = MAX_HEIGHT;
+
+// Computed slide distances for each leg (cm)
+float slideDistance_A = 0.0;
+float slideDistance_B = 0.0;
+float slideDistance_C = 0.0;
+
+// Computed step targets for each motor
+long stepTarget_A = 0;
+long stepTarget_B = 0;
+long stepTarget_C = 0;
+
+
+
+// Calibration state
+bool isCalibrating     = false;
+int  calMotorIndex     = 0;       // 0=A, 1=B, 2=C
+long calStartSteps     = 0;
+float calKnownDistance = 0.0;
+
+// Manual move state
+bool isManualMove = false;
+
+
+
+// If the leg slope angle comes within this many degrees of 
+// the platform surface slope in that leg's direction,
+// warn the user about potential mechanical lock
+// (just a warning, does NOT abort the move)
+const float LOCK_WARNING_THRESHOLD_DEG = 5.0; // placeholder, tune as needed
+
+
+
+
+// ============================================================
+//   SETUP & LOOP (empty for now, to be filled in next steps)
+// ============================================================
+
+void setup() {
+  Serial.begin(115200);
+
+  // Wait for serial connection to establish
+  // Timeout after 3 seconds so it doesn't hang forever
+  // if no serial monitor is open
+  unsigned long startTime = millis();
+  while (!Serial && (millis() - startTime) < 3000) {
+    ; // wait
+  }
+  // Small additional delay for serial to stabilize
+  delay(5000);
+
+  // ── Motor A ──────────────────────────────────────────
+  motorA.setMaxSpeed(MOTOR_MAX_SPEED);
+  motorA.setAcceleration(MOTOR_ACCELERATION);
+  motorA.setCurrentPosition(0); // Home = 0 steps (slide = 0)
+
+  // ── Motor B ──────────────────────────────────────────
+  motorB.setMaxSpeed(MOTOR_MAX_SPEED);
+  motorB.setAcceleration(MOTOR_ACCELERATION);
+  motorB.setCurrentPosition(0);
+
+  // ── Motor C ──────────────────────────────────────────
+  motorC.setMaxSpeed(MOTOR_MAX_SPEED);
+  motorC.setAcceleration(MOTOR_ACCELERATION);
+  motorC.setCurrentPosition(0);
+
+  // ── Startup Message ───────────────────────────────────
+  Serial.println(F("============================================"));
+  Serial.println(F("   3-LEG PARALLEL PLATFORM - INITIALISED   "));
+  Serial.println(F("============================================"));
+  Serial.println(F("ASSUMPTION: Platform is physically at HOME"));
+  Serial.println(F("            (all legs vertical, slide = 0) "));
+  Serial.println(F("            before powering on.            "));
+  Serial.println(F("--------------------------------------------"));
+  Serial.println(F("COMMANDS:"));
+  Serial.println(F("  P,R,H  -> Set Pitch(deg), Roll(deg), Height(cm)"));
+  Serial.println(F("           Example:  5.0,-3.0,38.0"));
+  Serial.println(F("  H or h -> Go HOME"));
+  Serial.println(F("  X or x -> EMERGENCY STOP"));
+  Serial.println(F("============================================"));
+
+}
+
+void loop() {
+  handleSerialInput();
+
+  // Keep running motors toward their targets every loop tick
+  motorA.run();
+  motorB.run();
+  motorC.run();
+
+  checkMotionComplete();
+}
+
+
+
+
+// ============================================================
+//   SERIAL INPUT HANDLING
+// ============================================================
+
+void handleSerialInput() {
+  if (!Serial.available()) return;
+
+  // ── Calibration input intercept ───────────────────────
+  // If we are in calibration mode and motor has stopped,
+  // next numeric input is the measured distance
+  if (isCalibrating && !isMoving) {
+    char c = Serial.peek();
+    if (isDigit(c) || c == '.') {
+      handleCalibrationInput();
+      return;
+    }
+  }
+
+  char firstChar = Serial.peek();
+
+  // ── Emergency Stop ───────────────────────────────────
+  if (firstChar == 'x' || firstChar == 'X') {
+    Serial.read();
+    emergencyStop();
+    while (Serial.available()) Serial.read();
+    return;
+  }
+
+  // ── Help ─────────────────────────────────────────────
+  if (firstChar == '?') {
+    Serial.read();
+    printHelp();
+    while (Serial.available()) Serial.read();
+    return;
+  }
+
+  // ── Status Query ─────────────────────────────────────
+  if (firstChar == 's' || firstChar == 'S') {
+    Serial.read();
+    printStatus();
+    while (Serial.available()) Serial.read();
+    return;
+  }
+
+  // ── Home Command ─────────────────────────────────────
+  if (firstChar == 'h' || firstChar == 'H') {
+    Serial.read();
+    goHome();
+    while (Serial.available()) Serial.read();
+    return;
+  }
+
+  // ── Calibration ──────────────────────────────────────
+  if (firstChar == 'c' || firstChar == 'C') {
+    Serial.read();
+    while (Serial.available()) Serial.read();
+    startCalibration();
+    return;
+  }
+
+  // ── Manual Motor Move ─────────────────────────────────
+  if (firstChar == 'm' || firstChar == 'M') {
+    Serial.read(); // consume 'M'
+
+    // Format: M <motorIndex> <cm>
+    // motorIndex: 0=A, 1=B, 2=C
+    // cm: positive = slide out, negative = slide in
+    // Example: M 0 5.0   -> move Motor A outward by 5 cm
+    int   motorIdx = Serial.parseInt();
+    float moveCm   = Serial.parseFloat();
+    while (Serial.available()) Serial.read();
+
+    manualMotorMove(motorIdx, moveCm);
+    return;
+  }
+
+  // ── Pitch, Roll, Height Command ───────────────────────
+  if (isDigit(firstChar) || firstChar == '-' || firstChar == '.') {
+    float pitch  = Serial.parseFloat();
+    float roll   = Serial.parseFloat();
+    float height = Serial.parseFloat();
+    while (Serial.available()) Serial.read();
+
+    Serial.println(F("--------------------------------------------"));
+    Serial.print(F("  CMD RECEIVED -> Pitch: ")); Serial.print(pitch);
+    Serial.print(F(" deg  |  Roll: "));           Serial.print(roll);
+    Serial.print(F(" deg  |  Height: "));         Serial.print(height);
+    Serial.println(F(" cm"));
+
+    calculateAndMove(pitch, roll, height);
+    return;
+  }
+
+  // ── Discard unrecognized ──────────────────────────────
+  Serial.read();
+}
+
+
+// ============================================================
+//   MOTION COMPLETE CHECK
+//   Call this every loop() iteration
+// ============================================================
+
+void checkMotionComplete() {
+  if (!isMoving) return;
+
+  if (motorA.distanceToGo() == 0 &&
+      motorB.distanceToGo() == 0 &&
+      motorC.distanceToGo() == 0) {
+
+    if (isManualMove) {
+      // Back-calculate full platform state from all 3 slide distances
+      // (slideDistance_A/B/C were already updated in manualMotorMove)
+      float legVertA = sqrt(sq(LEG_LENGTH) - sq(slideDistance_A));
+      float legVertB = sqrt(sq(LEG_LENGTH) - sq(slideDistance_B));
+      float legVertC = sqrt(sq(LEG_LENGTH) - sq(slideDistance_C));
+
+      float zA = legVertA + HEIGHT_OFFSET;
+      float zB = legVertB + HEIGHT_OFFSET;
+      float zC = legVertC + HEIGHT_OFFSET;
+
+      float recoveredHeight = (zA + zB + zC) / 3.0;
+
+      float offA = zA - recoveredHeight;
+      float offB = zB - recoveredHeight;
+      float offC = zC - recoveredHeight;
+
+      float R        = CIRCUMRADIUS;
+      float sinPitch = constrain(-offA / R, -1.0, 1.0);
+      float recoveredPitch = asin(sinPitch) * 180.0 / PI;
+
+      float cosPitch = cos(recoveredPitch * PI / 180.0);
+      float sinRoll  = 0.0;
+      if (abs(cosPitch) > 0.001) {
+        sinRoll = constrain(
+          (offB - offC) / (R * sqrt(3.0) * cosPitch),
+          -1.0, 1.0
+        );
+      }
+      float recoveredRoll = asin(sinRoll) * 180.0 / PI;
+
+      currentPitch_deg = recoveredPitch;
+      currentRoll_deg  = recoveredRoll;
+      currentHeight_cm = recoveredHeight;
+      targetPitch_deg  = recoveredPitch;
+      targetRoll_deg   = recoveredRoll;
+      targetHeight_cm  = recoveredHeight;
+
+      // Update vertex Z globals
+      vertexZ_A = zA;
+      vertexZ_B = zB;
+      vertexZ_C = zC;
+
+      isManualMove = false;
+
+      Serial.println(F("--------------------------------------------"));
+      Serial.println(F("  MANUAL MOVE COMPLETE. Recovered state:    "));
+      Serial.print(F("  Pitch:  ")); Serial.print(currentPitch_deg); Serial.println(F(" deg"));
+      Serial.print(F("  Roll:   ")); Serial.print(currentRoll_deg);  Serial.println(F(" deg"));
+      Serial.print(F("  Height: ")); Serial.print(currentHeight_cm); Serial.println(F(" cm"));
+      Serial.println(F("============================================"));
+
+    } else {
+      // Normal move complete
+      currentPitch_deg = targetPitch_deg;
+      currentRoll_deg  = targetRoll_deg;
+      currentHeight_cm = targetHeight_cm;
+
+      Serial.println(F("--------------------------------------------"));
+      Serial.println(F("  STATUS: Target reached. Holding position. "));
+      Serial.print(F("  Pitch: "));  Serial.print(currentPitch_deg);
+      Serial.print(F(" deg  |  Roll: ")); Serial.print(currentRoll_deg);
+      Serial.print(F(" deg  |  Height: ")); Serial.print(currentHeight_cm);
+      Serial.println(F(" cm"));
+      Serial.println(F("============================================"));
+    }
+
+    isMoving = false;
+  }
+}
+
+
+
+// ============================================================
+//   INVERSE KINEMATICS - MAIN
+// ============================================================
+
+void calculateAndMove(float pitch_deg, float roll_deg, float height_target_cm) {
+
+  // Step 1: Convert to radians
+  float pitch = pitch_deg * PI / 180.0;
+  float roll  = roll_deg  * PI / 180.0;
+
+  // Step 2: Vertex XY positions (fixed, platform is rigid)
+  float R = CIRCUMRADIUS;
+
+  float xA =  R,        yA =  0.0;
+  float xB = -R / 2.0,  yB =  R * sqrt(3.0) / 2.0;
+  float xC = -R / 2.0,  yC = -R * sqrt(3.0) / 2.0;
+
+  // Step 3: Z offsets from center for each vertex
+  // Derived from rotation matrix (Ry * Rx), Z row only
+  // z_offset = -x * sin(pitch) + y * cos(pitch) * sin(roll)
+  float zOffset_A = -xA * sin(pitch) + yA * cos(pitch) * sin(roll);
+  float zOffset_B = -xB * sin(pitch) + yB * cos(pitch) * sin(roll);
+  float zOffset_C = -xC * sin(pitch) + yC * cos(pitch) * sin(roll);
+
+  // Step 4: Height ceiling constraint
+  // No vertex can exceed MAX_HEIGHT (home position)
+  // So center height is capped at: MAX_HEIGHT - highest_offset
+  float maxOffset     = max(zOffset_A, max(zOffset_B, zOffset_C));
+  float heightCeiling = MAX_HEIGHT - maxOffset;
+
+  float actual_height = height_target_cm;
+
+  if (actual_height > heightCeiling) {
+    actual_height = heightCeiling;
+    Serial.println(F("  ! WARNING: Height exceeds physical ceiling. Adjusted:"));
+    Serial.print(F("             New height = "));
+    Serial.print(actual_height);
+    Serial.println(F(" cm"));
+  }
+
+  if (actual_height < MIN_HEIGHT) {
+    actual_height = MIN_HEIGHT;
+    Serial.println(F("  ! WARNING: Height below minimum. Clamped to MIN_HEIGHT."));
+  }
+
+  // Store targets (committed to current only after motion completes)
+  targetPitch_deg = pitch_deg;
+  targetRoll_deg  = roll_deg;
+  targetHeight_cm = actual_height;
+
+  // Step 5: Absolute vertex Z heights
+  vertexZ_A = actual_height + zOffset_A;
+  vertexZ_B = actual_height + zOffset_B;
+  vertexZ_C = actual_height + zOffset_C;
+
+  Serial.println(F("  -- Vertex Heights (cm) --"));
+  Serial.print(F("     A: ")); Serial.print(vertexZ_A);
+  Serial.print(F("  |  B: ")); Serial.print(vertexZ_B);
+  Serial.print(F("  |  C: ")); Serial.println(vertexZ_C);
+
+  // Step 6: Solve each leg
+  bool validA = solveLeg(vertexZ_A, slideDistance_A, stepTarget_A, "A");
+  bool validB = solveLeg(vertexZ_B, slideDistance_B, stepTarget_B, "B");
+  bool validC = solveLeg(vertexZ_C, slideDistance_C, stepTarget_C, "C");
+
+  // Step 7: Lock warning check
+  checkLockWarning(pitch_deg, roll_deg);
+
+  // Step 8: Command motors if all legs valid
+  if (validA && validB && validC) {
+    motorA.moveTo(stepTarget_A);
+    motorB.moveTo(stepTarget_B);
+    motorC.moveTo(stepTarget_C);
+    isMoving = true;
+
+    Serial.println(F("  -- Motor Targets (steps) --"));
+    Serial.print(F("     A: ")); Serial.print(stepTarget_A);
+    Serial.print(F("  |  B: ")); Serial.print(stepTarget_B);
+    Serial.print(F("  |  C: ")); Serial.println(stepTarget_C);
+    Serial.println(F("  >> Moving..."));
+  } else {
+    Serial.println(F("  !! MOVE ABORTED: One or more legs could not reach target."));
+  }
+}
+
+
+// ============================================================
+//   INVERSE KINEMATICS - PER LEG SOLVER
+// ============================================================
+
+bool solveLeg(float vertexZ, float &slideOut, long &stepsOut, const char* label) {
+
+  float z = vertexZ;
+
+  // Clamp vertex Z to physical bounds
+  if (z > MAX_HEIGHT) {
+    z = MAX_HEIGHT;
+    Serial.print(F("  ! Leg ")); Serial.print(label);
+    Serial.println(F(": Z clamped to MAX_HEIGHT"));
+  }
+  if (z < MIN_HEIGHT) {
+    z = MIN_HEIGHT;
+    Serial.print(F("  ! Leg ")); Serial.print(label);
+    Serial.println(F(": Z clamped to MIN_HEIGHT"));
+  }
+
+  // Strip out HEIGHT_OFFSET to get pure leg vertical component
+  float legVertical = z - HEIGHT_OFFSET;
+
+  if (legVertical < 0.0) {
+    Serial.print(F("  !! Leg ")); Serial.print(label);
+    Serial.println(F(": legVertical negative. Check HEIGHT_OFFSET & MIN_HEIGHT."));
+    slideOut = MAX_SLIDE;
+    stepsOut = (long)(MAX_SLIDE * STEPS_PER_CM);
+    return false;
+  }
+
+  // Pythagoras: slide = sqrt(LEG_LENGTH^2 - legVertical^2)
+  float slideReq    = sqrt(sq(LEG_LENGTH) - sq(legVertical));
+  float slideActual = slideReq;
+  bool  clipped     = false;
+
+  // Apply MAX_SLIDE constraint
+  if (slideActual > MAX_SLIDE) {
+    slideActual = MAX_SLIDE;
+    clipped     = true;
+    Serial.print(F("  ! Leg ")); Serial.print(label);
+    Serial.println(F(": Slide clipped to MAX_SLIDE. Height compromised."));
+  }
+
+  slideOut = slideActual;
+  stepsOut = (long)(slideActual * STEPS_PER_CM);
+
+  Serial.print(F("  Leg ")); Serial.print(label);
+  Serial.print(F(" | VertexZ: "));  Serial.print(vertexZ);
+  Serial.print(F(" | SlideReq: ")); Serial.print(slideReq);
+  Serial.print(F(" | SlideAct: ")); Serial.print(slideActual);
+  Serial.print(F(" | Steps: "));    Serial.print(stepsOut);
+  if (clipped) Serial.print(F(" [CLIPPED]"));
+  Serial.println();
+
+  return true;
+}
+
+
+// ============================================================
+//   LOCK WARNING CHECK
+// ============================================================
+
+void checkLockWarning(float pitch_deg, float roll_deg) {
+  // Lock condition: the leg tilt angle + platform slope angle
+  // in that leg's radial direction approaches 90 degrees.
+  // At 90 degrees, the leg motion becomes parallel to the
+  // platform surface — it can no longer support the vertex,
+  // causing a mechanical lock/snap.
+
+  // Leg tilt angles from vertical (degrees)
+  float legTiltA = asin(constrain(slideDistance_A / LEG_LENGTH, -1.0, 1.0)) * 180.0 / PI;
+  float legTiltB = asin(constrain(slideDistance_B / LEG_LENGTH, -1.0, 1.0)) * 180.0 / PI;
+  float legTiltC = asin(constrain(slideDistance_C / LEG_LENGTH, -1.0, 1.0)) * 180.0 / PI;
+
+  // Platform slope in each leg's radial direction (degrees)
+  float platSlopeA = getPlatformSlopeInDirection(pitch_deg, roll_deg, ANGLE_A_DEG);
+  float platSlopeB = getPlatformSlopeInDirection(pitch_deg, roll_deg, ANGLE_B_DEG);
+  float platSlopeC = getPlatformSlopeInDirection(pitch_deg, roll_deg, ANGLE_C_DEG);
+
+  // Sum approaching 90 deg = lock condition
+  float sumA = legTiltA + abs(platSlopeA);
+  float sumB = legTiltB + abs(platSlopeB);
+  float sumC = legTiltC + abs(platSlopeC);
+
+  Serial.println(F("  -- Lock Check (leg_tilt + plat_slope, warn if near 90) --"));
+  Serial.print(F("     A: ")); Serial.print(sumA);
+  Serial.print(F("  |  B: ")); Serial.print(sumB);
+  Serial.print(F("  |  C: ")); Serial.println(sumC);
+
+  if (abs(sumA - 90.0) < LOCK_WARNING_THRESHOLD_DEG) {
+    Serial.println(F("  !! LOCK WARNING: Leg A approaching lock condition!"));
+  }
+  if (abs(sumB - 90.0) < LOCK_WARNING_THRESHOLD_DEG) {
+    Serial.println(F("  !! LOCK WARNING: Leg B approaching lock condition!"));
+  }
+  if (abs(sumC - 90.0) < LOCK_WARNING_THRESHOLD_DEG) {
+    Serial.println(F("  !! LOCK WARNING: Leg C approaching lock condition!"));
+  }
+}
+
+
+// ============================================================
+//   PLATFORM SLOPE IN A GIVEN RADIAL DIRECTION
+// ============================================================
+
+float getPlatformSlopeInDirection(float pitch_deg, float roll_deg, float direction_deg) {
+  // Projects pitch and roll onto a given radial direction.
+  // Result is the effective platform tilt angle (degrees)
+  // when viewed along that direction from center.
+  float dir_rad = direction_deg * PI / 180.0;
+  float slope   = pitch_deg * cos(dir_rad) + roll_deg * sin(dir_rad);
+  return slope; // degrees, signed
+}
+
+// ============================================================
+//   HELP
+// ============================================================
+
+void printHelp() {
+  Serial.println(F("============================================"));
+  Serial.println(F("   COMMAND REFERENCE                        "));
+  Serial.println(F("============================================"));
+  Serial.println(F("  P,R,H  -> Move platform                   "));
+  Serial.println(F("            Pitch (deg), Roll (deg),         "));
+  Serial.println(F("            Height (cm)                      "));
+  Serial.println(F("            Example: 5.0,-3.0,38.0           "));
+  Serial.println(F("--------------------------------------------"));
+  Serial.println(F("  H or h -> Go HOME                         "));
+  Serial.println(F("            All legs vertical, slide=0       "));
+  Serial.println(F("--------------------------------------------"));
+  Serial.println(F("  S or s -> Status                          "));
+  Serial.println(F("            Print current platform state     "));
+  Serial.println(F("--------------------------------------------"));
+  Serial.println(F("  C or c -> Calibrate                       "));
+  Serial.println(F("            Finds STEPS_PER_CM for each leg  "));
+  Serial.println(F("            Homes automatically after done   "));
+  Serial.println(F("--------------------------------------------"));
+  Serial.println(F("  M <i> <cm> -> Manual motor move           "));
+  Serial.println(F("            i = motor index (0=A, 1=B, 2=C) "));
+  Serial.println(F("            cm = distance (+out / -in)       "));
+  Serial.println(F("            Example: M 0 5.0                 "));
+  Serial.println(F("--------------------------------------------"));
+  Serial.println(F("  X or x -> EMERGENCY STOP                  "));
+  Serial.println(F("  ?      -> This help screen                 "));
+  Serial.println(F("============================================"));
+  Serial.println(F("  PHYSICAL CONSTANTS (current values):      "));
+  Serial.print(F("    SIDE_LENGTH   = ")); Serial.print(SIDE_LENGTH);   Serial.println(F(" cm"));
+  Serial.print(F("    LEG_LENGTH    = ")); Serial.print(LEG_LENGTH);    Serial.println(F(" cm"));
+  Serial.print(F("    HEIGHT_OFFSET = ")); Serial.print(HEIGHT_OFFSET); Serial.println(F(" cm"));
+  Serial.print(F("    MAX_HEIGHT    = ")); Serial.print(MAX_HEIGHT);    Serial.println(F(" cm"));
+  Serial.print(F("    MIN_HEIGHT    = ")); Serial.print(MIN_HEIGHT);    Serial.println(F(" cm"));
+  Serial.print(F("    MAX_SLIDE     = ")); Serial.print(MAX_SLIDE);     Serial.println(F(" cm"));
+  Serial.print(F("    STEPS_PER_REV = ")); Serial.println(STEPS_PER_REV);
+  Serial.print(F("    CM_PER_REV    = ")); Serial.print(CM_PER_REV);   Serial.println(F(" cm"));
+  Serial.print(F("    STEPS_PER_CM  = ")); Serial.println(STEPS_PER_CM);
+  Serial.println(F("============================================"));
+}
+
+
+// ============================================================
+//   STATUS QUERY
+// ============================================================
+
+void printStatus() {
+  Serial.println(F("============================================"));
+  Serial.println(F("   PLATFORM STATUS                          "));
+  Serial.println(F("============================================"));
+  Serial.print(F("  Moving:       ")); Serial.println(isMoving ? F("YES") : F("NO"));
+  Serial.println(F("  -- Current State --                       "));
+  Serial.print(F("  Pitch:        ")); Serial.print(currentPitch_deg);  Serial.println(F(" deg"));
+  Serial.print(F("  Roll:         ")); Serial.print(currentRoll_deg);   Serial.println(F(" deg"));
+  Serial.print(F("  Height:       ")); Serial.print(currentHeight_cm);  Serial.println(F(" cm"));
+  Serial.println(F("  -- Vertex Heights --                      "));
+  Serial.print(F("  Vertex A:     ")); Serial.print(vertexZ_A); Serial.println(F(" cm"));
+  Serial.print(F("  Vertex B:     ")); Serial.print(vertexZ_B); Serial.println(F(" cm"));
+  Serial.print(F("  Vertex C:     ")); Serial.print(vertexZ_C); Serial.println(F(" cm"));
+  Serial.println(F("  -- Slide Distances --                     "));
+  Serial.print(F("  Slide A:      ")); Serial.print(slideDistance_A); Serial.println(F(" cm"));
+  Serial.print(F("  Slide B:      ")); Serial.print(slideDistance_B); Serial.println(F(" cm"));
+  Serial.print(F("  Slide C:      ")); Serial.print(slideDistance_C); Serial.println(F(" cm"));
+  Serial.println(F("  -- Motor Step Positions --                "));
+  Serial.print(F("  Motor A:      ")); Serial.print(motorA.currentPosition()); Serial.println(F(" steps"));
+  Serial.print(F("  Motor B:      ")); Serial.print(motorB.currentPosition()); Serial.println(F(" steps"));
+  Serial.print(F("  Motor C:      ")); Serial.print(motorC.currentPosition()); Serial.println(F(" steps"));
+  if (isMoving) {
+    Serial.println(F("  -- Distance To Go --                    "));
+    Serial.print(F("  Motor A:      ")); Serial.print(motorA.distanceToGo()); Serial.println(F(" steps"));
+    Serial.print(F("  Motor B:      ")); Serial.print(motorB.distanceToGo()); Serial.println(F(" steps"));
+    Serial.print(F("  Motor C:      ")); Serial.print(motorC.distanceToGo()); Serial.println(F(" steps"));
+  }
+  Serial.println(F("============================================"));
+}
+
+
+// ============================================================
+//   CALIBRATION
+//   Moves each motor a known distance, counts steps taken,
+//   derives STEPS_PER_CM, then homes.
+//   User must measure actual slide distance and enter it.
+// ============================================================
+
+void startCalibration() {
+  if (isMoving) {
+    Serial.println(F("  !! Cannot calibrate while moving. Stop first."));
+    return;
+  }
+
+  Serial.println(F("============================================"));
+  Serial.println(F("   CALIBRATION MODE                         "));
+  Serial.println(F("============================================"));
+  Serial.println(F("  This will move each motor a fixed number  "));
+  Serial.println(F("  of steps. Measure the actual slide        "));
+  Serial.println(F("  distance and enter it when prompted.      "));
+  Serial.println(F("  Platform will home automatically after.   "));
+  Serial.println(F("--------------------------------------------"));
+  Serial.println(F("  Starting with Motor A...                  "));
+  Serial.println(F("  Moving Motor A by 1000 steps.             "));
+  Serial.println(F("  Measure the slide distance (cm) and       "));
+  Serial.println(F("  enter it when motor stops.                "));
+
+  isCalibrating  = true;
+  calMotorIndex  = 0;
+  calStartSteps  = 0;
+
+  // Move motor A by fixed 1000 steps from home
+  motorA.setCurrentPosition(0);
+  motorA.moveTo(1000);
+  isMoving = true;
+}
+
+void handleCalibrationInput() {
+  // Called when user enters measured distance during calibration
+  // This is triggered from handleSerialInput when isCalibrating == true
+  // and a numeric value is received
+
+  float measuredCm = Serial.parseFloat();
+  while (Serial.available()) Serial.read();
+
+  if (measuredCm <= 0.0) {
+    Serial.println(F("  !! Invalid measurement. Enter a positive cm value."));
+    return;
+  }
+
+  // Compute STEPS_PER_CM for this motor
+  long stepsTaken      = 1000; // we moved exactly 1000 steps
+  float computed_SPC   = stepsTaken / measuredCm;
+
+  Serial.println(F("--------------------------------------------"));
+  Serial.print(F("  Motor "));
+  Serial.print(calMotorIndex == 0 ? "A" : calMotorIndex == 1 ? "B" : "C");
+  Serial.print(F(" -> Steps taken: ")); Serial.print(stepsTaken);
+  Serial.print(F(" | Measured: "));     Serial.print(measuredCm);
+  Serial.print(F(" cm | STEPS_PER_CM = ")); Serial.println(computed_SPC);
+
+  // Return this motor to zero before next
+  if (calMotorIndex == 0) {
+    motorA.moveTo(0);
+    isMoving = true;
+
+    // Brief wait for motor to return (blocking here is acceptable
+    // since we are in calibration mode, not normal operation)
+    while (motorA.distanceToGo() != 0) motorA.run();
+
+    Serial.println(F("  Motor A returned. Starting Motor B...    "));
+    Serial.println(F("  Moving Motor B by 1000 steps.            "));
+    Serial.println(F("  Measure and enter distance (cm):         "));
+
+    calMotorIndex = 1;
+    motorB.setCurrentPosition(0);
+    motorB.moveTo(1000);
+    isMoving = true;
+
+  } else if (calMotorIndex == 1) {
+    motorB.moveTo(0);
+    isMoving = true;
+    while (motorB.distanceToGo() != 0) motorB.run();
+
+    Serial.println(F("  Motor B returned. Starting Motor C...    "));
+    Serial.println(F("  Moving Motor C by 1000 steps.            "));
+    Serial.println(F("  Measure and enter distance (cm):         "));
+
+    calMotorIndex = 2;
+    motorC.setCurrentPosition(0);
+    motorC.moveTo(1000);
+    isMoving = true;
+
+  } else if (calMotorIndex == 2) {
+    motorC.moveTo(0);
+    isMoving = true;
+    while (motorC.distanceToGo() != 0) motorC.run();
+
+    // All 3 done
+    isCalibrating = false;
+    isMoving      = false;
+
+    Serial.println(F("============================================"));
+    Serial.println(F("   CALIBRATION COMPLETE                     "));
+    Serial.println(F("   Update STEPS_PER_CM in your code with    "));
+    Serial.println(F("   the average of the 3 values above if     "));
+    Serial.println(F("   they are consistent, or individually     "));
+    Serial.println(F("   if motors differ.                        "));
+    Serial.println(F("   Homing now...                            "));
+    Serial.println(F("============================================"));
+
+    goHome();
+  }
+}
+
+
+// ============================================================
+//   MANUAL MOTOR MOVE
+//   Moves a single motor by a specified cm amount.
+//   Updates platform state via back-calculation after move.
+// ============================================================
+
+void manualMotorMove(int motorIndex, float cm) {
+  if (isMoving) {
+    Serial.println(F("  !! Cannot manual move while platform is moving."));
+    return;
+  }
+  if (motorIndex < 0 || motorIndex > 2) {
+    Serial.println(F("  !! Invalid motor index. Use 0=A, 1=B, 2=C."));
+    return;
+  }
+
+  // Compute target slide for this motor
+  float currentSlide = 0.0;
+  float targetSlide  = 0.0;
+
+  if (motorIndex == 0) {
+    currentSlide = slideDistance_A;
+    targetSlide  = currentSlide + cm;
+  } else if (motorIndex == 1) {
+    currentSlide = slideDistance_B;
+    targetSlide  = currentSlide + cm;
+  } else {
+    currentSlide = slideDistance_C;
+    targetSlide  = currentSlide + cm;
+  }
+
+  // Clamp target slide to valid range
+  if (targetSlide < 0.0) {
+    targetSlide = 0.0;
+    Serial.println(F("  ! Slide clamped to 0 (fully retracted)."));
+  }
+  if (targetSlide > MAX_SLIDE) {
+    targetSlide = MAX_SLIDE;
+    Serial.println(F("  ! Slide clamped to MAX_SLIDE."));
+  }
+
+  long targetSteps = (long)(targetSlide * STEPS_PER_CM);
+
+  Serial.println(F("--------------------------------------------"));
+  Serial.print(F("  MANUAL MOVE -> Motor "));
+  Serial.println(motorIndex == 0 ? "A" : motorIndex == 1 ? "B" : "C");
+  Serial.print(F("  Current slide: ")); Serial.print(currentSlide); Serial.println(F(" cm"));
+  Serial.print(F("  Target slide:  ")); Serial.print(targetSlide);  Serial.println(F(" cm"));
+  Serial.print(F("  Target steps:  ")); Serial.println(targetSteps);
+
+  // Command the motor
+  if (motorIndex == 0) {
+    motorA.moveTo(targetSteps);
+    slideDistance_A = targetSlide;
+  } else if (motorIndex == 1) {
+    motorB.moveTo(targetSteps);
+    slideDistance_B = targetSlide;
+  } else {
+    motorC.moveTo(targetSteps);
+    slideDistance_C = targetSlide;
+  }
+
+  isMoving     = true;
+  isManualMove = true;
+}
+
+
+// ============================================================
+//   GO HOME
+//   Returns all legs to vertical (slide = 0, step = 0)
+//   This brings platform to: pitch=0, roll=0, height=MAX_HEIGHT
+// ============================================================
+
+void goHome() {
+  Serial.println(F("============================================"));
+  Serial.println(F("  CMD: HOME"));
+  Serial.println(F("  Returning all legs to vertical (slide=0)"));
+  Serial.println(F("============================================"));
+
+  // Step target 0 = HOME = slide fully retracted
+  // This is valid because we zeroed all motors at startup
+  // assuming physical home position
+  motorA.moveTo(0);
+  motorB.moveTo(0);
+  motorC.moveTo(0);
+
+  // Update targets so checkMotionComplete() reports correctly
+  targetPitch_deg = 0.0;
+  targetRoll_deg  = 0.0;
+  targetHeight_cm = MAX_HEIGHT;
+
+  isMoving = true;
+
+  Serial.println(F("  >> Moving to HOME..."));
+}
+
+
+// ============================================================
+//   EMERGENCY STOP
+//   Immediately halts all motors in place
+//   Does NOT return to home, just freezes wherever they are
+// ============================================================
+
+void emergencyStop() {
+  Serial.println(F("============================================"));
+  Serial.println(F("  !! EMERGENCY STOP TRIGGERED !!"));
+  Serial.println(F("============================================"));
+
+  motorA.stop();
+  motorB.stop();
+  motorC.stop();
+
+  motorA.moveTo(motorA.currentPosition());
+  motorB.moveTo(motorB.currentPosition());
+  motorC.moveTo(motorC.currentPosition());
+
+  isMoving = false;
+
+  // ── Back-calculate state from current step positions ──
+  // Steps -> slide distance (cm)
+  float slideA = motorA.currentPosition() / STEPS_PER_CM;
+  float slideB = motorB.currentPosition() / STEPS_PER_CM;
+  float slideC = motorC.currentPosition() / STEPS_PER_CM;
+
+  // Slide -> leg vertical component
+  // legVertical = sqrt(LEG_LENGTH^2 - slide^2)
+  float legVertA = sqrt(sq(LEG_LENGTH) - sq(slideA));
+  float legVertB = sqrt(sq(LEG_LENGTH) - sq(slideB));
+  float legVertC = sqrt(sq(LEG_LENGTH) - sq(slideC));
+
+  // Leg vertical -> actual vertex Z (add back HEIGHT_OFFSET)
+  float zA = legVertA + HEIGHT_OFFSET;
+  float zB = legVertB + HEIGHT_OFFSET;
+  float zC = legVertC + HEIGHT_OFFSET;
+
+  // ── Recover center height and tilt from vertex Z values ──
+  // Center height is simply the average of all 3 vertex heights
+  // (true for any planar tilt of an equilateral triangle)
+  float recoveredHeight = (zA + zB + zC) / 3.0;
+
+  // Z offsets from center
+  float offA = zA - recoveredHeight;
+  float offB = zB - recoveredHeight;
+  float offC = zC - recoveredHeight;
+
+  // Recover pitch and roll from Z offsets
+  // Recall from Step 4.2:
+  //   zOffset = -x * sin(pitch) + y * cos(pitch) * sin(roll)
+  // For vertex A: (x=R, y=0)  --> offA = -R * sin(pitch)
+  //   => sin(pitch) = -offA / R
+  // For vertex B: (x=-R/2, y=R*sqrt(3)/2)
+  // and vertex C: (x=-R/2, y=-R*sqrt(3)/2)
+  //   offB + offC = 2 * (-R/2) * (-sin(pitch)) = R * sin(pitch)
+  //   offB - offC = 2 * (R*sqrt(3)/2) * cos(pitch) * sin(roll)
+  //              = R*sqrt(3) * cos(pitch) * sin(roll)
+  //   => sin(roll) = (offB - offC) / (R * sqrt(3) * cos(pitch))
+
+  float R = CIRCUMRADIUS;
+
+  float sinPitch = -offA / R;
+  sinPitch = constrain(sinPitch, -1.0, 1.0);
+  float recoveredPitch = asin(sinPitch) * 180.0 / PI;
+
+  float cosPitch = cos(recoveredPitch * PI / 180.0);
+  float sinRoll  = 0.0;
+
+  if (abs(cosPitch) > 0.001) {
+    sinRoll = (offB - offC) / (R * sqrt(3.0) * cosPitch);
+    sinRoll = constrain(sinRoll, -1.0, 1.0);
+  }
+  float recoveredRoll = asin(sinRoll) * 180.0 / PI;
+
+  // ── Update current state to recovered values ───────────
+  currentPitch_deg = recoveredPitch;
+  currentRoll_deg  = recoveredRoll;
+  currentHeight_cm = recoveredHeight;
+
+  // Also sync target to current so next moveTo is consistent
+  targetPitch_deg  = recoveredPitch;
+  targetRoll_deg   = recoveredRoll;
+  targetHeight_cm  = recoveredHeight;
+
+  // ── Report ─────────────────────────────────────────────
+  Serial.println(F("  Motors halted. Recovered platform state:"));
+  Serial.print(F("    Pitch:  ")); Serial.print(currentPitch_deg); Serial.println(F(" deg"));
+  Serial.print(F("    Roll:   ")); Serial.print(currentRoll_deg);  Serial.println(F(" deg"));
+  Serial.print(F("    Height: ")); Serial.print(currentHeight_cm); Serial.println(F(" cm"));
+  Serial.println(F("  >> You may issue a new target or HOME from this state."));
+  Serial.println(F("============================================"));
+}
